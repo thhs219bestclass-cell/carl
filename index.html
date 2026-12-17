@@ -238,7 +238,7 @@
             CAM-01 台64線中和段 (限速 70 km/h)
           </span>
           <span id="hud-res" class="px-2 py-1 rounded-lg text-[11px] font-mono bg-slate-950/80 border border-cyan-500/40 text-cyan-200">
-            HD 1280×720
+            極速 960×540
           </span>
           <span id="hud-fps" class="px-2 py-1 rounded-lg text-[11px] font-mono bg-slate-950/80 border border-slate-700/80 text-emerald-300">
             60 FPS
@@ -278,10 +278,10 @@
             📐 框選車牌：關
           </button>
           <button id="btn-toggle-perf" onclick="togglePerfMode()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-teal-600/25 hover:bg-teal-600/35 border border-teal-500/50 text-teal-300 cursor-pointer">
-            ⚡ 流暢度：極速 60FPS
+            ⚡ 流暢度：極速省電
           </button>
           <button id="btn-toggle-sharpen" onclick="toggleSharpen()" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 cursor-pointer">
-            ✨ 畫質：標準銳化
+            ✨ 畫質：原圖極速
           </button>
           <button id="btn-toggle-night" onclick="toggleNightVision()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 cursor-pointer">
             🌙 夜視增強：關
@@ -841,7 +841,7 @@
       roiDragging: false,
       roiRect: null,
       perfMode: 'fast', // fast | hd
-      sharpenLevel: 1, // 0 | 1 | 2
+      sharpenLevel: 0, // 0(預設原圖極速，避免無WebGL裝置CPU卡頓) | 1 | 2
       nightVision: false,
       magnifierEnabled: false,
       mouseX: -1,
@@ -854,9 +854,9 @@
       customYoloEnabled: true,
       soundEnabled: true,
       proxyAvailable: false,
-      viewW: 1280,
-      viewH: 720,
-      mediaRect: { x: 0, y: 0, w: 1280, h: 720 },
+      viewW: 960,
+      viewH: 540,
+      mediaRect: { x: 0, y: 0, w: 960, h: 540 },
       gateAY: 0.34,
       gateBY: 0.72,
       draggingGate: null,
@@ -905,6 +905,8 @@
     let customDetections = [];
     let isRunningCustomYolo = false;
     let lastCustomYoloTs = 0;
+    let lastCustomYoloDoneTs = 0;
+    let lastYoloDurationMs = 200;
 
     let lprSession = null;
     let lprModelName = '';
@@ -915,6 +917,8 @@
     let lastCocoTs = 0;
     let isRunningPlateScan = false;
     let lastPlateScanTs = 0;
+    let lastPlateScanDoneTs = 0;
+    let lastPlateScanDurationMs = 200;
     let lastOcclusionTs = 0;
     let tesseractWorker = null;
 
@@ -1077,6 +1081,7 @@
     async function loadOnnxFromBuffer(buf, name) {
       if (typeof ort === 'undefined') throw new Error('onnxruntime-web 尚未載入');
       ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.0/dist/';
+      ort.env.wasm.simd = true;
       const session = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
       const inpName = session.inputNames[0] || 'images';
       const outName = session.outputNames[0] || 'output0';
@@ -1199,6 +1204,7 @@
     async function runCustomYoloOnSource(sourceEl, srcW, srcH, skipStateUpdate = false) {
       if (!customOnnxSession || !state.customYoloEnabled) return [];
       if (!skipStateUpdate && isRunningCustomYolo) return customDetections;
+      const t0 = performance.now();
       if (!skipStateUpdate) isRunningCustomYolo = true;
 
       try {
@@ -1344,7 +1350,11 @@
       } catch (e) {
         return [];
       } finally {
-        if (!skipStateUpdate) isRunningCustomYolo = false;
+        if (!skipStateUpdate) {
+          lastYoloDurationMs = Math.max(80, performance.now() - t0);
+          lastCustomYoloDoneTs = performance.now();
+          isRunningCustomYolo = false;
+        }
       }
     }
 
@@ -1453,6 +1463,7 @@
     async function runContinuousPlateScan(sourceEl, srcW, srcH) {
       if (!state.autoPlateEnabled || isRunningPlateScan) return;
       if (!lprSession && state.sourceType === 'sim') return;
+      const t0 = performance.now();
       isRunningPlateScan = true;
       state.continuousScanCount++;
 
@@ -1461,7 +1472,7 @@
         // Tier 1: LPD / Enforcement ONNX detected license_plate boxes
         customDetections
           .filter(d => d.label === 'license_plate')
-          .slice(0, 4)
+          .slice(0, 2)
           .forEach(d => {
             const rw = d.x2 - d.x1;
             const rh = d.y2 - d.y1;
@@ -1476,9 +1487,9 @@
             }
           });
 
-        // Tier 2: Lower-rear bumper region of up to 4 nearest tracked vehicles
-        if (regions.length < 4 && state.tracks.length > 0) {
-          const sortedTracks = [...state.tracks].sort((a, b) => (b.y + b.h) - (a.y + a.h)).slice(0, 4);
+        // Tier 2: Lower-rear bumper region of up to 2 nearest tracked vehicles (避免塞爆主執行緒)
+        if (regions.length < 2 && state.tracks.length > 0) {
+          const sortedTracks = [...state.tracks].sort((a, b) => (b.y + b.h) - (a.y + a.h)).slice(0, 2);
           for (const t of sortedTracks) {
             if (t.w < 0.06 || t.h < 0.06) continue;
             regions.push({
@@ -1502,7 +1513,9 @@
         const tctx = tmpCrop.getContext('2d');
         const nowMs = Date.now();
 
-        for (const r of regions.slice(0, 4)) {
+        for (const r of regions.slice(0, 2)) {
+          // 讓出主執行緒一個 tick，確保視訊與介面不掉幀
+          await new Promise(resolve => setTimeout(resolve, 0));
           const sx = Math.max(0, Math.floor(r.x * srcW));
           const sy = Math.max(0, Math.floor(r.y * srcH));
           const sw = Math.max(16, Math.floor(r.w * srcW));
@@ -1550,6 +1563,8 @@
         }
       } catch (e) {
       } finally {
+        lastPlateScanDurationMs = Math.max(80, performance.now() - t0);
+        lastPlateScanDoneTs = performance.now();
         isRunningPlateScan = false;
       }
     }
@@ -2334,14 +2349,15 @@
         if (state.nightVision) filters.push('brightness(1.42) contrast(1.28) saturate(1.15)');
         if (filters.length > 0) ctx.filter = filters.join(' ');
         ctx.drawImage(activeEl, dx, dy, dw, dh);
-        ctx.restore();
+        // Trigger AI Inference on Real Media (靜態圖片僅於載入時推論一次，動態串流採自適應錯開排程)
+        if (!state.paused && state.sourceType !== 'image') {
+          const yoloCooldown = Math.max(450, lastYoloDurationMs * 1.4);
+          const plateCooldown = Math.max(750, lastPlateScanDurationMs * 1.6);
 
-        // Trigger AI Inference on Real Media
-        if (!state.paused) {
-          if (customOnnxSession && state.customYoloEnabled && now - lastCustomYoloTs > 140) {
+          if (customOnnxSession && state.customYoloEnabled && !isRunningCustomYolo && !isRunningPlateScan && now - lastCustomYoloDoneTs > yoloCooldown) {
             lastCustomYoloTs = now;
             runCustomYoloOnSource(activeEl, srcW, srcH);
-          } else if (!customOnnxSession && cocoModel && !isRunningCoco && now - lastCocoTs > 180) {
+          } else if (!customOnnxSession && cocoModel && !isRunningCoco && !isRunningPlateScan && now - lastCocoTs > 450) {
             lastCocoTs = now;
             isRunningCoco = true;
             cocoModel.detect(activeEl).then(preds => {
@@ -2350,13 +2366,12 @@
             }).catch(() => {}).finally(() => { isRunningCoco = false; });
           }
 
-          const scanInterval = lprSession ? 320 : 1400;
-          if (state.autoPlateEnabled && now - lastPlateScanTs > scanInterval) {
+          if (state.autoPlateEnabled && !isRunningPlateScan && !isRunningCustomYolo && now - lastPlateScanDoneTs > (lprSession ? plateCooldown : 1800)) {
             lastPlateScanTs = now;
             runContinuousPlateScan(activeEl, srcW, srcH);
           }
 
-          if (state.showOcclusion && now - lastOcclusionTs > 900) {
+          if (state.showOcclusion && now - lastOcclusionTs > 1500) {
             lastOcclusionTs = now;
             analyzeLateralOcclusion(activeEl, srcW, srcH);
           }
@@ -2571,10 +2586,10 @@
     }
     function togglePerfMode() {
       state.perfMode = state.perfMode === 'fast' ? 'hd' : 'fast';
-      state.viewW = state.perfMode === 'hd' ? 1920 : 1280;
-      state.viewH = state.perfMode === 'hd' ? 1080 : 720;
-      document.getElementById('hud-res').textContent = `HD ${state.viewW}×${state.viewH}`;
-      document.getElementById('btn-toggle-perf').textContent = state.perfMode === 'fast' ? '⚡ 流暢度：極速 60FPS' : '💎 畫質：1080p 超清晰';
+      state.viewW = state.perfMode === 'hd' ? 1280 : 960;
+      state.viewH = state.perfMode === 'hd' ? 720 : 540;
+      document.getElementById('hud-res').textContent = state.perfMode === 'hd' ? `HD ${state.viewW}×${state.viewH}` : `極速 ${state.viewW}×${state.viewH}`;
+      document.getElementById('btn-toggle-perf').textContent = state.perfMode === 'fast' ? '⚡ 流暢度：極速省電' : '💎 畫質：720p 清晰';
     }
     function toggleSharpen() {
       state.sharpenLevel = (state.sharpenLevel + 1) % 3;
