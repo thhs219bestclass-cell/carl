@@ -286,8 +286,8 @@
           <button id="btn-toggle-radar-hud" onclick="toggleRadarHud()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer" title="顯示專業警用雷達測速儀表板與毫秒時間戳">
             📡 警用測速 HUD：開
           </button>
-          <button id="btn-toggle-auto-plate" onclick="toggleAutoPlate()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer" title="偵測到車輛或載入照片時，自動掃描定位並抓取車牌號碼">
-            🎯 自動抓車牌：開
+          <button id="btn-toggle-auto-plate" onclick="toggleAutoPlate()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer" title="全時段持續循環掃描畫面中的所有車牌（支援 LPD+LPRNet 雙 ONNX 與近距離鏡頭直掃）">
+            🔄 連續掃車牌：開
           </button>
           <button id="btn-toggle-custom-yolo" onclick="toggleCustomYolo()" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-violet-950/80 hover:bg-violet-900/80 border border-violet-500/40 text-violet-200 cursor-pointer" title="啟用或停用自訂 ONNX 模型推論">
             🚦 ONNX 推論：開
@@ -795,7 +795,10 @@
       lastFpsUiTs: 0,
       lastDetectTs: 0,
       lastCustomYoloTs: 0,
-      lastOcclusionTs: 0
+      lastOcclusionTs: 0,
+      lastContinuousScanTs: 0,
+      continuousScanCount: 0,
+      lastPlateFoundTs: 0
     };
 
     function showToast(msg, type) {
@@ -1676,6 +1679,15 @@
           } else {
             state.sourceMode = 'image';
             imgEl.crossOrigin = 'anonymous';
+            imgEl.onload = () => {
+              if (state.paused) return;
+              if (customOrtSession && state.customYoloEnabled && !isRunningCustomYolo) {
+                runCustomYoloOnSource(imgEl, imgEl.naturalWidth, imgEl.naturalHeight);
+              }
+              if (state.autoPlateEnabled && !isRunningOcr && !isRunningLpr) {
+                runContinuousPlateScan(imgEl, imgEl.naturalWidth, imgEl.naturalHeight);
+              }
+            };
             imgEl.onerror = () => {
               state.sourceMode = 'direct-img';
               directFallbackImg.style.display = 'block';
@@ -2338,6 +2350,13 @@
         state.lastOcclusionTs = now;
         analyzeLateralOcclusion(videoEl, srcW, srcH);
       }
+
+      // Continuous License Plate Scanning Loop (runs automatically on live video / webcam / screen capture)
+      const scanInterval = lprOrtSession ? 320 : 1000;
+      if (isVideo && !state.paused && state.autoPlateEnabled && !isRunningOcr && !isRunningLpr && now - state.lastContinuousScanTs > scanInterval) {
+        state.lastContinuousScanTs = now;
+        runContinuousPlateScan(videoEl, srcW, srcH);
+      }
     }
 
     function drawOverlays() {
@@ -2449,214 +2468,175 @@
           ctx.fillStyle = '#020617';
           ctx.fillText(pb.plate, px + 5, Math.max(12, py - 6));
         }
+
+        // Live Continuous Plate Scanning Indicator Pill
+        if (state.autoPlateEnabled && !state.paused) {
+          const scanTag = '🔄 連續掃車牌中 #' + state.continuousScanCount + (lprOrtSession ? ' (LPRNet ONNX)' : ' (OCR)');
+          ctx.font = 'bold 11px Inter, Noto Sans TC, monospace';
+          const stw = ctx.measureText(scanTag).width + 16;
+          ctx.fillStyle = 'rgba(6,78,59,0.88)';
+          ctx.beginPath();
+          ctx.roundRect(10, h - 32, stw, 22, 6);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(52,211,153,0.7)';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.fillStyle = '#6ee7b7';
+          ctx.fillText(scanTag, 18, h - 17);
+        }
       }
 
-      // 1B. Lateral Sight-Distance Occlusion 1/3 Guide Zones
+      // 2. Dual Speed Trap Gates (Draggable Line A & Line B)
+      const ay = state.gateAY * h;
+      const by = state.gateBY * h;
+      ctx.save();
+      ctx.setLineDash([8, 6]);
+      ctx.lineWidth = 2;
+
+      ctx.strokeStyle = 'rgba(56,189,248,0.85)';
+      ctx.beginPath(); ctx.moveTo(0, ay); ctx.lineTo(w, ay); ctx.stroke();
+      ctx.fillStyle = 'rgba(2,132,199,0.9)';
+      ctx.fillRect(8, ay - 18, 92, 16);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 10px Inter, Noto Sans TC, sans-serif';
+      ctx.fillText('測速線 A (可拖曳)', 12, ay - 6);
+
+      ctx.strokeStyle = 'rgba(251,146,60,0.85)';
+      ctx.beginPath(); ctx.moveTo(0, by); ctx.lineTo(w, by); ctx.stroke();
+      ctx.fillStyle = 'rgba(234,88,12,0.9)';
+      ctx.fillRect(8, by - 18, 92, 16);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('測速線 B (可拖曳)', 12, by - 6);
+      ctx.restore();
+
+      // 3. Lateral Sight-Distance Occlusion Zones
       if (state.occlusionEnabled) {
-        const leftW = w * 0.33;
-        const rightX = w * 0.67;
-        ctx.fillStyle = 'rgba(239,68,68,0.12)';
-        ctx.fillRect(0, 0, leftW, h);
-        ctx.fillRect(rightX, 0, w - rightX, h);
-        ctx.strokeStyle = 'rgba(251,191,36,0.75)';
+        ctx.fillStyle = 'rgba(239,68,68,0.14)';
+        ctx.fillRect(0, 0, w / 3, h);
+        ctx.fillRect((w * 2) / 3, 0, w / 3, h);
+        ctx.strokeStyle = 'rgba(251,191,36,0.55)';
         ctx.lineWidth = 1.5;
-        ctx.setLineDash([6, 6]);
+        ctx.setLineDash([5, 5]);
         ctx.beginPath();
-        ctx.moveTo(leftW, 0); ctx.lineTo(leftW, h);
-        ctx.moveTo(rightX, 0); ctx.lineTo(rightX, h);
+        ctx.moveTo(w / 3, 0); ctx.lineTo(w / 3, h);
+        ctx.moveTo((w * 2) / 3, 0); ctx.lineTo((w * 2) / 3, h);
         ctx.stroke();
         ctx.setLineDash([]);
       }
 
-      // 2. Draggable Dual Speed Gates (A & B) + Calibration Speed Trap Corridor
-      const ay = state.gateAY * h;
-      const by = state.gateBY * h;
-      const topGate = Math.min(ay, by);
-      const botGate = Math.max(ay, by);
-      const distMVal = parseFloat(document.getElementById('gate-distance-m').value) || 15;
-
-      ctx.fillStyle = 'rgba(56,189,248,0.06)';
-      ctx.fillRect(0, topGate, w, botGate - topGate);
-
-      ctx.lineWidth = 2;
-      ctx.setLineDash([8, 6]);
-      ctx.strokeStyle = '#38bdf8';
-      ctx.beginPath(); ctx.moveTo(0, ay); ctx.lineTo(w, ay); ctx.stroke();
-      ctx.strokeStyle = '#f43f5e';
-      ctx.beginPath(); ctx.moveTo(0, by); ctx.lineTo(w, by); ctx.stroke();
-      ctx.setLineDash([]);
-
-      ctx.font = 'bold 11px Inter, sans-serif';
-      ctx.fillStyle = 'rgba(14,165,233,0.9)';
-      ctx.fillRect(w - 122, ay - 18, 116, 17);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText('測速線 A (可拖曳)', w - 116, ay - 6);
-
-      ctx.fillStyle = 'rgba(225,29,72,0.9)';
-      ctx.fillRect(w - 122, by - 18, 116, 17);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText('測速線 B (可拖曳)', w - 116, by - 6);
-
-      ctx.fillStyle = 'rgba(15,23,42,0.82)';
-      ctx.fillRect(8, (topGate + botGate) / 2 - 10, 112, 20);
-      ctx.strokeStyle = 'rgba(56,189,248,0.5)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(8, (topGate + botGate) / 2 - 10, 112, 20);
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = 'bold 10px monospace';
-      ctx.fillText('↕ 測速區間 ' + distMVal.toFixed(1) + 'm', 14, (topGate + botGate) / 2 + 3.5);
-
-      // 2B. Professional Police Speed Radar HUD Panel (Top-Right)
-      if (state.radarHudEnabled) {
-        const lim = parseFloat(document.getElementById('speed-limit-kmh').value) || 70;
-        const tol = Math.max(0, parseInt(document.getElementById('speed-tolerance-kmh').value, 10) || 0);
-        const trig = lim + tol;
-        const lock = state.lastRadarLock;
-        const nowD = new Date();
-        const msStr = nowD.toLocaleTimeString('zh-TW', { hour12: false }) + '.' + String(nowD.getMilliseconds()).padStart(3, '0');
-
-        const hudW = 224, hudH = 104;
-        const hx = w - hudW - 10;
-        const hy = 10;
-
-        ctx.fillStyle = 'rgba(2,6,23,0.86)';
-        ctx.beginPath();
-        ctx.roundRect(hx, hy, hudW, hudH, 8);
-        ctx.fill();
-        ctx.strokeStyle = lock.triggered ? 'rgba(244,63,94,0.85)' : 'rgba(56,189,248,0.55)';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-
-        ctx.fillStyle = '#94a3b8';
-        ctx.font = 'bold 9px monospace';
-        ctx.fillText('TW-POL-RADAR-01 · ' + msStr, hx + 8, hy + 14);
-
-        const spColor = lock.severe ? '#fb7185' : (lock.triggered ? '#fbbf24' : '#34d399');
-        ctx.fillStyle = spColor;
-        ctx.font = '900 32px monospace';
-        ctx.fillText(lock.speed > 0 ? String(lock.speed).padStart(3, '0') : '---', hx + 10, hy + 52);
-        ctx.font = 'bold 11px monospace';
-        ctx.fillStyle = '#cbd5e1';
-        ctx.fillText('km/h', hx + 76, hy + 50);
-
-        ctx.fillStyle = '#e2e8f0';
-        ctx.font = 'bold 10px Inter, sans-serif';
-        ctx.fillText('速限 ' + lim + ' (+' + tol + ')', hx + 122, hy + 34);
-        ctx.fillStyle = '#fbbf24';
-        ctx.fillText('舉發門檻 >' + trig, hx + 122, hy + 49);
-
-        ctx.fillStyle = 'rgba(15,23,42,0.95)';
-        ctx.fillRect(hx + 8, hy + 62, hudW - 16, 34);
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 13px monospace';
-        ctx.fillText('牌照: ' + (lock.plate || 'WAIT'), hx + 14, hy + 78);
-        ctx.fillStyle = lock.triggered ? '#fda4af' : '#38bdf8';
-        ctx.font = 'bold 10px Inter, sans-serif';
-        ctx.fillText((lock.direction || '雙向') + (lock.fineText ? ' · ' + lock.fineText : ' · 雙向雷達監控中'), hx + 14, hy + 92);
-      }
-
-      // 2C. Camera Shutter Flash Effect on Violation Capture
-      if (Date.now() < state.evidenceFlashUntil) {
-        const alpha = Math.min(0.65, (state.evidenceFlashUntil - Date.now()) / 260 * 0.65);
-        ctx.fillStyle = 'rgba(255,255,255,' + alpha.toFixed(2) + ')';
-        ctx.fillRect(0, 0, w, h);
-      }
-
-      // 3. Manual Defect Pins
+      // 4. Manual Defect Pins
       state.manualPins.forEach((p, idx) => {
-        const px = p.x * w, py = p.y * h;
+        const px = p.x * w;
+        const py = p.y * h;
         ctx.fillStyle = '#f43f5e';
         ctx.beginPath();
-        ctx.arc(px, py, 10, 0, Math.PI * 2);
+        ctx.arc(px, py, 9, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 2;
         ctx.stroke();
         ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 10px sans-serif';
+        ctx.font = 'bold 10px Inter, sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(String(idx + 1), px, py + 3.5);
         ctx.textAlign = 'left';
       });
 
-      // 4. Plate ROI Crop Box
+      // 5. Manual Plate ROI Box
       if (state.roiBox && state.roiBox.w > 4 && state.roiBox.h > 4) {
         ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 3]);
         ctx.strokeRect(state.roiBox.x, state.roiBox.y, state.roiBox.w, state.roiBox.h);
-        ctx.fillStyle = 'rgba(56,189,248,0.16)';
-        ctx.fillRect(state.roiBox.x, state.roiBox.y, state.roiBox.w, state.roiBox.h);
+        ctx.setLineDash([]);
       }
 
-      // 5. 3x Raw-Pixel HD Magnifier Lens
-      if (state.magnifierEnabled && state.pointerPos && state.sourceMode !== 'direct-img') {
-        const { x: mx, y: my } = state.pointerPos;
-        const r = 74;
-        const lensX = mx + r + 24 > w ? mx - r - 20 : mx + r + 20;
-        const lensY = my - r - 12 < 0 ? my + r + 16 : my - r - 12;
+      // 6. Police Radar HUD (Top-Right)
+      if (state.radarHudEnabled) {
+        const boxW = 205;
+        const boxH = 88;
+        const bx = w - boxW - 10;
+        const byHud = 10;
+        const lock = state.lastRadarLock;
+        const isAlert = Date.now() < state.policeFlashUntil;
 
-        ctx.save();
+        ctx.fillStyle = 'rgba(2,6,23,0.86)';
         ctx.beginPath();
-        ctx.arc(lensX, lensY, r, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.fillStyle = '#020617';
-        ctx.fillRect(lensX - r, lensY - r, r * 2, r * 2);
-
-        if (state.sourceMode === 'sim') {
-          const dpr = canvas.width / w;
-          const sw = (r * 2 / 3) * dpr;
-          const sh = (r * 2 / 3) * dpr;
-          ctx.drawImage(canvas, mx * dpr - sw / 2, my * dpr - sh / 2, sw, sh, lensX - r, lensY - r, r * 2, r * 2);
-        } else {
-          const srcEl = state.sourceMode === 'video' ? videoEl : imgEl;
-          const srcW = state.sourceMode === 'video' ? videoEl.videoWidth : imgEl.naturalWidth;
-          const srcH = state.sourceMode === 'video' ? videoEl.videoHeight : imgEl.naturalHeight;
-          if (srcW && srcH && mr.w > 0) {
-            const sx = ((mx - mr.x) / mr.w) * srcW;
-            const sy = ((my - mr.y) / mr.h) * srcH;
-            const cropW = ((r * 2 / 3) / mr.w) * srcW;
-            const cropH = ((r * 2 / 3) / mr.h) * srcH;
-            ctx.filter = 'url(#hd-sharpen-ultra) contrast(1.08)';
-            ctx.drawImage(srcEl, sx - cropW / 2, sy - cropH / 2, cropW, cropH, lensX - r, lensY - r, r * 2, r * 2);
-          }
-        }
-        ctx.restore();
-
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.arc(lensX, lensY, r, 0, Math.PI * 2);
+        ctx.roundRect(bx, byHud, boxW, boxH, 10);
+        ctx.fill();
+        ctx.strokeStyle = isAlert ? '#f43f5e' : 'rgba(56,189,248,0.5)';
+        ctx.lineWidth = isAlert ? 2.5 : 1.2;
         ctx.stroke();
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = 'bold 10px monospace';
+        ctx.fillText('POLICE RADAR · ' + (lock.direction || 'STANDBY'), bx + 10, byHud + 17);
+
+        ctx.fillStyle = lock.severe ? '#fb7185' : (lock.triggered ? '#fde047' : '#34d399');
+        ctx.font = '900 32px monospace';
+        ctx.fillText(lock.speed > 0 ? String(lock.speed) : '000', bx + 10, byHud + 53);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = 'bold 12px monospace';
+        ctx.fillText('km/h', bx + 84, byHud + 51);
+
+        ctx.fillStyle = '#38bdf8';
+        ctx.font = 'bold 11px monospace';
+        ctx.fillText('PLATE: ' + (lock.plate || '---'), bx + 10, byHud + 74);
       }
 
-      // 6. Police Red/Blue Flashing Border & High-Priority Banner
-      const now = Date.now();
-      if (now < state.policeFlashUntil) {
-        const isRed = Math.floor(now / 140) % 2 === 0;
-        ctx.strokeStyle = isRed ? '#f43f5e' : '#3b82f6';
-        ctx.lineWidth = 8;
-        ctx.strokeRect(4, 4, w - 8, h - 8);
-      }
-      if (now < state.policeBannerUntil && state.policeBannerText) {
-        ctx.fillStyle = 'rgba(225,29,72,0.92)';
-        ctx.fillRect(w * 0.14, 44, w * 0.72, 30);
+      // 7. Police Violation Banner & Camera Shutter Flash
+      const nowMs = Date.now();
+      if (nowMs < state.policeBannerUntil && state.policeBannerText) {
+        ctx.fillStyle = 'rgba(190,18,60,0.92)';
+        ctx.fillRect(0, h - 40, w, 40);
         ctx.fillStyle = '#ffffff';
         ctx.font = 'bold 13px Inter, Noto Sans TC, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(state.policeBannerText, w / 2, 64);
-        ctx.textAlign = 'left';
+        ctx.fillText(state.policeBannerText, 14, h - 16);
+      }
+      if (nowMs < state.evidenceFlashUntil) {
+        ctx.fillStyle = 'rgba(255,255,255,0.45)';
+        ctx.fillRect(0, 0, w, h);
+      }
+
+      // 8. 3x HD Magnifier Loupe
+      if (state.magnifierEnabled && state.pointerPos && (state.sourceMode === 'video' || state.sourceMode === 'image')) {
+        const srcEl = state.sourceMode === 'video' ? videoEl : imgEl;
+        const srcW = state.sourceMode === 'video' ? videoEl.videoWidth : imgEl.naturalWidth;
+        const srcH = state.sourceMode === 'video' ? videoEl.videoHeight : imgEl.naturalHeight;
+        if (srcW && srcH && mr.w > 0 && mr.h > 0) {
+          const mx = state.pointerPos.x;
+          const my = state.pointerPos.y;
+          const relX = (mx - mr.x) / mr.w;
+          const relY = (my - mr.y) / mr.h;
+          if (relX >= 0 && relX <= 1 && relY >= 0 && relY <= 1) {
+            const r = 74;
+            const cropW = Math.min(srcW, Math.round(srcW * 0.16));
+            const cropH = Math.min(srcH, Math.round(cropW));
+            const sx = Math.max(0, Math.min(srcW - cropW, Math.round(relX * srcW - cropW / 2)));
+            const sy = Math.max(0, Math.min(srcH - cropH, Math.round(relY * srcH - cropH / 2)));
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(mx, my, r, 0, Math.PI * 2);
+            ctx.clip();
+            ctx.drawImage(srcEl, sx, sy, cropW, cropH, mx - r, my - r, r * 2, r * 2);
+            ctx.restore();
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.arc(mx, my, r, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
       }
     }
 
-    function mainLoop(ts) {
-      const dt = Math.min(0.1, (ts - state.lastFrameTime) / 1000);
-      state.lastFrameTime = ts;
-      if (dt > 0) {
-        state.fps = Math.round(state.fps * 0.9 + (1 / dt) * 0.1);
-        if (hudFpsEl && ts - state.lastFpsUiTs > 350) {
-          state.lastFpsUiTs = ts;
-          hudFpsEl.textContent = state.fps + ' FPS';
-        }
+    function mainLoop(now) {
+      const dt = Math.min(0.08, Math.max(0.001, (now - state.lastFrameTime) / 1000));
+      state.lastFrameTime = now;
+      state.fps = Math.round(state.fps * 0.85 + (1 / dt) * 0.15);
+      if (now - state.lastFpsUiTs > 350 && hudFpsEl) {
+        state.lastFpsUiTs = now;
+        hudFpsEl.textContent = state.fps + ' FPS';
       }
 
       if (state.sourceMode === 'sim') {
@@ -3259,9 +3239,130 @@
     function recordAutoGrabbedPlate(plate, vehicleType, kmh, limit) {
       const now = Date.now();
       const prevTs = state.recentAutoPlates[plate] || 0;
-      if (kmh === 0 && now - prevTs < 12000) return;
+      if (kmh === 0 && now - prevTs < 5000) return;
       state.recentAutoPlates[plate] = now;
       recordPlateEvent(plate, vehicleType, kmh, limit);
+    }
+
+    async function runContinuousPlateScan(srcEl, srcW, srcH) {
+      if (isRunningOcr || isRunningLpr || !srcEl || !srcW || !srcH) return;
+      if (!lprOrtSession && typeof Tesseract === 'undefined') return;
+
+      isRunningOcr = true;
+      state.continuousScanCount++;
+      const limit = parseFloat(document.getElementById('speed-limit-kmh').value) || 70;
+
+      try {
+        const regions = [];
+
+        // Tier 1: LPD ONNX license_plate detections (highest accuracy)
+        customDetections.filter(d => d.label === 'license_plate').slice(0, 3).forEach(d => {
+          regions.push({
+            sx: Math.max(0, Math.round(d.x1 * srcW)),
+            sy: Math.max(0, Math.round(d.y1 * srcH)),
+            sw: Math.max(16, Math.round((d.x2 - d.x1) * srcW)),
+            sh: Math.max(12, Math.round((d.y2 - d.y1) * srcH)),
+            tight: true,
+            label: 'LPD 車牌框',
+            speedKmh: 0
+          });
+        });
+
+        // Tier 2: Active vehicle tracks (lower 65% of vehicle bbox)
+        if (regions.length < 3) {
+          const vehs = state.tracks
+            .filter(t => ['car', 'truck', 'bus', 'motorcycle'].includes(t.cls) && t.rawBbox && t.w > 48)
+            .sort((a, b) => (b.w * b.h) - (a.w * a.h))
+            .slice(0, 2);
+          for (const v of vehs) {
+            const [bx, by, bw, bh] = v.rawBbox;
+            const cands = findPlateCandidates(
+              srcEl,
+              Math.max(0, Math.round(bx)),
+              Math.max(0, Math.round(by + bh * 0.35)),
+              Math.min(srcW, Math.round(bw)),
+              Math.min(srcH, Math.round(bh * 0.65)),
+              1
+            );
+            if (cands.length > 0) {
+              regions.push({ sx: cands[0].sx, sy: cands[0].sy, sw: cands[0].sw, sh: cands[0].sh, tight: true, label: translateClass(v.cls), speedKmh: v.speedKmh || 0, track: v });
+            } else {
+              regions.push({
+                sx: Math.max(0, Math.round(bx + bw * 0.12)),
+                sy: Math.max(0, Math.round(by + bh * 0.48)),
+                sw: Math.min(srcW, Math.round(bw * 0.76)),
+                sh: Math.min(srcH, Math.round(bh * 0.48)),
+                tight: false,
+                label: translateClass(v.cls),
+                speedKmh: v.speedKmh || 0,
+                track: v
+              });
+            }
+          }
+        }
+
+        // Tier 3: Direct full-frame / close-up plate locator (works even when holding a plate to webcam)
+        if (regions.length === 0) {
+          const cands = findPlateCandidates(srcEl, Math.round(srcW * 0.08), Math.round(srcH * 0.15), Math.round(srcW * 0.84), Math.round(srcH * 0.78), 2);
+          cands.forEach(c => regions.push({ sx: c.sx, sy: c.sy, sw: c.sw, sh: c.sh, tight: true, label: '連續掃描', speedKmh: 0 }));
+        }
+
+        const foundBoxes = [];
+        let bestHit = null;
+        const worker = (!lprOrtSession && typeof Tesseract !== 'undefined') ? await getOcrWorker() : null;
+
+        for (const box of regions.slice(0, 3)) {
+          let plate = null, conf = 0, pCanvas = null;
+          if (lprOrtSession) {
+            const lprRes = await runLprNetOnRegion(srcEl, box.sx, box.sy, Math.max(16, box.sw), Math.max(12, box.sh));
+            if (lprRes && lprRes.plate) {
+              plate = lprRes.plate;
+              conf = lprRes.conf;
+              pCanvas = lprRes.canvas;
+            }
+          } else if (worker) {
+            await worker.setParameters({ tessedit_pageseg_mode: box.tight ? '7' : '11' });
+            const c = preprocessPlateRegion(srcEl, box.sx, box.sy, Math.max(16, box.sw), Math.max(12, box.sh), 'gray');
+            const res = await worker.recognize(c);
+            const parsed = parseTaiwanPlate(res.data.text);
+            const rc = Math.round(res.data.confidence || 0);
+            if (parsed) {
+              plate = parsed;
+              conf = rc;
+              pCanvas = c;
+            }
+          }
+
+          if (plate) {
+            foundBoxes.push({ plate, rx: box.sx / srcW, ry: box.sy / srcH, rw: box.sw / srcW, rh: box.sh / srcH });
+            if (box.track) {
+              box.track.plate = plate;
+              box.track.plateConfirmed = true;
+            }
+            if (!bestHit || conf > bestHit.conf) {
+              bestHit = { plate, conf, canvas: pCanvas, label: box.label, speedKmh: box.speedKmh };
+            }
+            recordAutoGrabbedPlate(plate, box.label, box.speedKmh || 0, limit);
+          }
+        }
+
+        if (foundBoxes.length > 0) {
+          state.detectedPlateBoxes = foundBoxes;
+          state.lastPlateFoundTs = Date.now();
+          updatePlatePreviewUI(
+            bestHit.canvas,
+            bestHit.plate,
+            (lprOrtSession ? 'LPRNet ' : '連續 OCR ') + bestHit.conf + '%',
+            '🔄 連續掃描 #' + state.continuousScanCount + ' · ' + bestHit.label + '（' + classifyTaiwanPlate(bestHit.plate) + '）'
+          );
+        } else if (Date.now() - state.lastPlateFoundTs > 1800) {
+          // Clear stale boxes after 1.8s when no plate is visible
+          state.detectedPlateBoxes = [];
+        }
+      } catch (e) {
+      } finally {
+        isRunningOcr = false;
+      }
     }
 
     async function autoGrabPlateForTrack(track) {
@@ -3802,13 +3903,15 @@
     function toggleAutoPlate() {
       state.autoPlateEnabled = !state.autoPlateEnabled;
       const btn = document.getElementById('btn-toggle-auto-plate');
-      btn.textContent = state.autoPlateEnabled ? '🎯 自動抓車牌：開' : '🎯 自動抓車牌：關';
+      btn.textContent = state.autoPlateEnabled ? '🔄 連續掃車牌：開' : '🔄 連續掃車牌：關';
       btn.className = state.autoPlateEnabled
         ? 'px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
         : 'px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 cursor-pointer';
       if (state.autoPlateEnabled) {
-        showToast('已開啟「🎯 自動抓車牌」', 'success');
+        showToast('已開啟「🔄 連續掃車牌」，將全時段自動循環辨識畫面車牌！', 'success');
         if (state.sourceMode === 'image') autoGrabPlatesFromImage(false);
+      } else {
+        state.detectedPlateBoxes = [];
       }
     }
 
