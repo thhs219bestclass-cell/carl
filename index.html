@@ -781,6 +781,12 @@
       'license_plate', 'crosswalk', 'red_light', 'green_light',
       'stop_line', 'no_helmet', 'illegal_parking'
     ];
+    const TW_TOP_TIER_14C_LABELS = [
+      'car', 'motorcycle', 'bus', 'truck', 'person',
+      'license_plate', 'crosswalk', 'traffic_light',
+      'red_light', 'green_light', 'yellow_light',
+      'helmet', 'no_helmet', 'stop_line'
+    ];
     const TW_RUGGED_16C_LABELS = [
       'car', 'motorcycle', 'bus', 'truck', 'person',
       'license_plate', 'crosswalk', 'red_light', 'green_light',
@@ -792,15 +798,16 @@
       motorcycle: '機車',
       bus: '公車',
       truck: '大貨車',
-      person: '行人',
-      license_plate: '車牌',
+      person: '🚶 行人',
+      license_plate: '🚘 車牌',
       crosswalk: '斑馬線',
-      'traffic light': '交通號誌',
-      traffic_light: '交通號誌',
+      'traffic light': '🚦 號誌',
+      traffic_light: '🚦 號誌',
       red_light: '🔴 紅燈',
       green_light: '🟢 綠燈',
       yellow_light: '🟡 黃燈',
       stop_line: '停止線',
+      helmet: '🟢 已戴安全帽',
       no_helmet: '🚨 未戴安全帽',
       illegal_parking: '疑似違停',
       emergency_vehicle: '🚑 緊急救護/警車',
@@ -810,17 +817,14 @@
     };
 
     const AUTO_ONNX_CANDIDATES = [
+      './tw_top_tier_14c.onnx',
       './tw_rugged_tactical_16c.onnx',
       './tw_intersection_enforcement.onnx',
       './lpd_vehicle_plate.onnx',
       './best.onnx',
       './best_2.onnx',
       './police_road_analysis.onnx',
-      './model.onnx',
-      './models/tw_rugged_tactical_16c.onnx',
-      './models/tw_intersection_enforcement.onnx',
-      './models/lpd_vehicle_plate.onnx',
-      './models/best.onnx'
+      './model.onnx'
     ];
     const AUTO_LPR_CANDIDATES = [
       './tw_lprnet.onnx',
@@ -1119,6 +1123,7 @@
       if (!customParam && !isHostedPage) return;
 
       const detList = customParam ? [customParam] : [
+        './tw_top_tier_14c.onnx',
         './tw_rugged_tactical_16c.onnx',
         './tw_intersection_enforcement.onnx',
         './lpd_vehicle_plate.onnx',
@@ -1265,11 +1270,13 @@
         const numClasses = Math.max(1, channels - 4);
         const labelList = numClasses === 2
           ? CUSTOM_YOLO_LABELS_2
-          : (numClasses === 16
-            ? TW_RUGGED_16C_LABELS
-            : (numClasses === 12
-              ? TW_ENFORCEMENT_LABELS_12
-              : (numClasses === 10 ? POLICE_ONNX_LABELS_10 : null)));
+          : (numClasses === 14
+            ? TW_TOP_TIER_14C_LABELS
+            : (numClasses === 16
+              ? TW_RUGGED_16C_LABELS
+              : (numClasses === 12
+                ? TW_ENFORCEMENT_LABELS_12
+                : (numClasses === 10 ? POLICE_ONNX_LABELS_10 : null))));
 
         const rawBoxes = [];
         for (let i = 0; i < numAnchors; i++) {
@@ -1283,8 +1290,8 @@
           }
           const label = (labelList && labelList[bestCls]) ? labelList[bestCls] : ('class_' + bestCls);
           const minThresh = label === 'license_plate'
-            ? 0.18
-            : (['crosswalk', 'traffic_light', 'traffic light', 'red_light', 'green_light', 'stop_line', 'no_helmet'].includes(label) ? 0.30 : 0.40);
+            ? 0.16
+            : (['crosswalk', 'traffic_light', 'traffic light', 'red_light', 'green_light', 'yellow_light', 'stop_line', 'helmet', 'no_helmet', 'person'].includes(label) ? 0.26 : 0.38);
           if (bestScore < minThresh) continue;
 
           const cx = channelsFirst ? data[0 * numAnchors + i] : data[i * channels + 0];
@@ -1321,7 +1328,15 @@
         }
 
         if (!skipStateUpdate) {
-          if (numClasses === 10 || numClasses === 12 || numClasses === 16) {
+          // 頂級紅綠燈像素分光二次校正：依號誌框內實際紅/黃/綠高亮像素比例鎖定燈號，消除遠距誤判
+          for (const d of kept) {
+            if (['traffic_light', 'traffic light', 'red_light', 'green_light', 'yellow_light'].includes(d.label)) {
+              const refined = verifyTrafficLightColor(sourceEl, srcW, srcH, d);
+              if (refined) d.label = refined;
+            }
+          }
+
+          if (numClasses === 10 || numClasses === 12 || numClasses === 14 || numClasses === 16) {
             const vehPreds = kept
               .filter(d => ['car', 'motorcycle', 'bus', 'truck', 'person', 'emergency_vehicle', 'bicycle'].includes(d.label))
               .map(d => ({
@@ -1341,7 +1356,7 @@
               state.occlusionData.illegalParked = Math.max(state.occlusionData.illegalParked, illegalCnt);
               updateOcclusionUI();
             }
-            if (numClasses === 12 || numClasses === 16) {
+            if (numClasses === 12 || numClasses === 14 || numClasses === 16) {
               evaluateIntersectionViolations(kept);
             }
           }
@@ -1358,33 +1373,59 @@
       }
     }
 
-    // =========================================================================
-    // 5. LPRNet ONNX CTC Decoder & Continuous 3-Tier License Plate Scanner
-    // =========================================================================
+    // 紅綠燈像素分光二次校正引擎（專治遠距/逆光紅綠燈色相誤判）
+    const tlCropCanvas = document.createElement('canvas');
+    tlCropCanvas.width = 24;
+    tlCropCanvas.height = 48;
+    const tlCropCtx = tlCropCanvas.getContext('2d', { willReadFrequently: true });
+
+    function verifyTrafficLightColor(sourceEl, srcW, srcH, box) {
+      try {
+        const sx = Math.max(0, Math.floor(box.x1 * srcW));
+        const sy = Math.max(0, Math.floor(box.y1 * srcH));
+        const sw = Math.max(6, Math.floor((box.x2 - box.x1) * srcW));
+        const sh = Math.max(6, Math.floor((box.y2 - box.y1) * srcH));
+        tlCropCtx.drawImage(sourceEl, sx, sy, sw, sh, 0, 0, 24, 48);
+        const d = tlCropCtx.getImageData(0, 0, 24, 48).data;
+        let redScore = 0, yellowScore = 0, greenScore = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          const r = d[i], g = d[i + 1], b = d[i + 2];
+          const bright = (r + g + b) / 3;
+          if (bright < 95) continue;
+          if (r > 170 && r > g * 1.45 && r > b * 1.45) redScore += (r - g);
+          else if (r > 165 && g > 145 && b < 115 && Math.abs(r - g) < 55) yellowScore += (r + g - 2 * b) * 0.5;
+          else if (g > 145 && g > r * 1.25 && (g > b * 1.05 || b > 140)) greenScore += (g - r);
+        }
+        const best = Math.max(redScore, yellowScore, greenScore);
+        if (best < 450) return null;
+        if (redScore === best) return 'red_light';
+        if (greenScore === best) return 'green_light';
+        return 'yellow_light';
+      } catch (e) {
+        return null;
+      }
+    }
+
     async function runLprNetOnCrop(cropCanvas) {
       if (!lprSession) return null;
       try {
         lprCtx.drawImage(cropCanvas, 0, 0, LPR_W, LPR_H);
-        const img = lprCtx.getImageData(0, 0, LPR_W, LPR_H);
-        const d = img.data;
-
-        // Auto contrast stretch for clear CCTV character edges
-        let minL = 255, maxL = 0;
-        for (let i = 0; i < d.length; i += 4) {
-          const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-          if (lum < minL) minL = lum;
-          if (lum > maxL) maxL = lum;
-        }
-        const span = Math.max(20, maxL - minL);
+        const imgData = lprCtx.getImageData(0, 0, LPR_W, LPR_H).data;
         const area = LPR_W * LPR_H;
+
+        // 自動對比拉伸 (Auto Contrast Stretch) 強化遠距與夜間車牌筆畫
+        let minLum = 255, maxLum = 0;
+        for (let p = 0; p < imgData.length; p += 4) {
+          const lum = imgData[p] * 0.299 + imgData[p + 1] * 0.587 + imgData[p + 2] * 0.114;
+          if (lum < minLum) minLum = lum;
+          if (lum > maxLum) maxLum = lum;
+        }
+        const span = Math.max(25, maxLum - minLum);
         const buf = lprTensorBuf;
         for (let i = 0, p = 0; i < area; i++, p += 4) {
-          const r = Math.min(255, Math.max(0, ((d[p] - minL) * 255) / span));
-          const g = Math.min(255, Math.max(0, ((d[p + 1] - minL) * 255) / span));
-          const b = Math.min(255, Math.max(0, ((d[p + 2] - minL) * 255) / span));
-          buf[i] = r / 255.0;
-          buf[area + i] = g / 255.0;
-          buf[area * 2 + i] = b / 255.0;
+          buf[i] = Math.min(1, Math.max(0, (imgData[p] - minLum) / span));
+          buf[area + i] = Math.min(1, Math.max(0, (imgData[p + 1] - minLum) / span));
+          buf[area * 2 + i] = Math.min(1, Math.max(0, (imgData[p + 2] - minLum) / span));
         }
 
         const tensor = new ort.Tensor('float32', buf, [1, 3, LPR_H, LPR_W]);
@@ -1394,36 +1435,34 @@
         const logits = out[lprSession.outputNames[0]];
         const T = logits.dims[1];
         const C = logits.dims[2];
-        const arr = logits.data;
+        const data = logits.data;
 
         let prev = -1;
-        let text = '';
+        let raw = '';
         let confSum = 0;
         let confCnt = 0;
         for (let t = 0; t < T; t++) {
-          let bestC = 0;
-          let bestV = -1e9;
-          let sumExp = 0;
+          let maxVal = -1e9;
+          let maxIdx = 0;
           const base = t * C;
           for (let c = 0; c < C; c++) {
-            const v = arr[base + c];
-            if (v > bestV) { bestV = v; bestC = c; }
+            const v = data[base + c];
+            if (v > maxVal) { maxVal = v; maxIdx = c; }
           }
-          for (let c = 0; c < C; c++) {
-            sumExp += Math.exp(arr[base + c] - bestV);
-          }
-          const prob = 1 / Math.max(1e-6, sumExp);
-          if (bestC !== 0 && bestC !== prev) {
-            text += LPR_CHARS[bestC - 1] || '';
-            confSum += prob;
+          if (maxIdx !== 0 && maxIdx !== prev) {
+            // Softmax confidence for selected char
+            let expSum = 0;
+            for (let c = 0; c < C; c++) expSum += Math.exp(data[base + c] - maxVal);
+            confSum += 1 / Math.max(1e-6, expSum);
             confCnt++;
+            raw += LPR_CHARS[maxIdx - 1] || '';
           }
-          prev = bestC;
+          prev = maxIdx;
         }
-
-        const plate = normalizeTaiwanPlate(text);
-        const conf = confCnt > 0 ? (confSum / confCnt) : 0;
-        if (!plate || conf < 0.54) return null;
+        const plate = normalizeTaiwanPlate(raw);
+        if (!plate) return null;
+        const conf = confCnt > 0 ? confSum / confCnt : 0;
+        if (conf < 0.56) return null;
         return { plate, conf, engine: 'LPRNet-ONNX' };
       } catch (e) {
         return null;
@@ -2103,7 +2142,9 @@
           else if (d.label === 'green_light') { strokeCol = '#22c55e'; fillCol = 'rgba(22,163,74,0.92)'; }
           else if (d.label === 'yellow_light') { strokeCol = '#facc15'; fillCol = 'rgba(202,138,4,0.95)'; textCol = '#020617'; }
           else if (d.label === 'stop_line') { strokeCol = '#f8fafc'; fillCol = 'rgba(51,65,85,0.92)'; dashed = true; }
+          else if (d.label === 'helmet') { strokeCol = '#22c55e'; fillCol = 'rgba(21,128,61,0.94)'; }
           else if (d.label === 'no_helmet') { strokeCol = '#ec4899'; fillCol = 'rgba(219,39,119,0.95)'; }
+          else if (d.label === 'person') { strokeCol = '#f59e0b'; fillCol = 'rgba(217,119,6,0.92)'; }
           else if (d.label === 'emergency_vehicle') { strokeCol = '#f97316'; fillCol = 'rgba(234,88,12,0.95)'; }
           else if (d.label === 'road_obstacle') { strokeCol = '#fbbf24'; fillCol = 'rgba(180,83,9,0.95)'; dashed = true; }
           else if (d.label === 'traffic light' || d.label === 'traffic_light') { strokeCol = '#facc15'; fillCol = 'rgba(202,138,4,0.94)'; textCol = '#020617'; }
@@ -2349,6 +2390,8 @@
         if (state.nightVision) filters.push('brightness(1.42) contrast(1.28) saturate(1.15)');
         if (filters.length > 0) ctx.filter = filters.join(' ');
         ctx.drawImage(activeEl, dx, dy, dw, dh);
+        ctx.restore();
+
         // Trigger AI Inference on Real Media (靜態圖片僅於載入時推論一次，動態串流採自適應錯開排程)
         if (!state.paused && state.sourceType !== 'image') {
           const yoloCooldown = Math.max(450, lastYoloDurationMs * 1.4);
