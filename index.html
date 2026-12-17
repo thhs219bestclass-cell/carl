@@ -15,17 +15,17 @@
 
   <!-- Open-Source Client-Side AI & Streaming (Zero API Key) -->
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js" defer></script>
-  <script>
-    window.addEventListener('DOMContentLoaded', () => {
-      if (typeof tf !== 'undefined' && tf.setBackend) {
-        tf.setBackend('cpu').catch(() => {});
-      }
-    });
-  </script>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.0/dist/ort.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.js" defer></script>
+  <script>
+    window.addEventListener('load', () => {
+      if (typeof tf !== 'undefined' && tf.setBackend) {
+        tf.setBackend('cpu').then(() => tf.ready()).catch(() => {});
+      }
+    });
+  </script>
 
   <style>
     html, body {
@@ -1014,10 +1014,20 @@
       if (typeof ort === 'undefined') return;
       ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.0/dist/';
 
-      // Check URL parameter ?model=... first
+      // 僅在網址帶 ?model= 或於正式託管主機 (非預覽沙盒) 嘗試自動載入同目錄 .onnx，減少無模型時的 404 紅字
       const params = new URLSearchParams(window.location.search);
       const customParam = params.get('model');
-      const detList = customParam ? [customParam, ...AUTO_ONNX_CANDIDATES] : AUTO_ONNX_CANDIDATES;
+      const host = window.location.hostname || '';
+      const isHostedPage = Boolean(host) && !host.includes('usercontent') && !host.includes('localhost') && !host.includes('127.0.0.1');
+      if (!customParam && !isHostedPage) return;
+
+      const detList = customParam ? [customParam] : [
+        './tw_rugged_tactical_16c.onnx',
+        './tw_intersection_enforcement.onnx',
+        './lpd_vehicle_plate.onnx',
+        './best.onnx',
+        './best_2.onnx'
+      ];
 
       for (const url of detList) {
         try {
@@ -1033,22 +1043,30 @@
         } catch (e) {}
       }
 
-      for (const url of AUTO_LPR_CANDIDATES) {
-        try {
-          const resp = await fetch(url, { cache: 'no-cache' });
-          if (!resp.ok) continue;
-          const ct = resp.headers.get('content-type') || '';
-          if (ct.includes('text/html')) continue;
-          const buf = await resp.arrayBuffer();
-          if (buf.byteLength < 50000) continue;
-          const fname = url.split('/').pop();
-          await loadOnnxFromBuffer(buf, fname);
-          break;
-        } catch (e) {}
+      if (isHostedPage && !customParam) {
+        for (const url of ['./tw_lprnet.onnx', './lprnet.onnx']) {
+          try {
+            const resp = await fetch(url, { cache: 'no-cache' });
+            if (!resp.ok) continue;
+            const ct = resp.headers.get('content-type') || '';
+            if (ct.includes('text/html')) continue;
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength < 50000) continue;
+            const fname = url.split('/').pop();
+            await loadOnnxFromBuffer(buf, fname);
+            break;
+          } catch (e) {}
+        }
       }
     }
 
     async function initAiEngine() {
+      if (typeof tf !== 'undefined' && tf.setBackend) {
+        try {
+          await tf.setBackend('cpu');
+          await tf.ready();
+        } catch (e) {}
+      }
       await autoLoadGithubOnnx();
       if (typeof cocoSsd !== 'undefined') {
         try {
