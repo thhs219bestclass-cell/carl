@@ -15,6 +15,13 @@
 
   <!-- Open-Source Client-Side AI & Streaming (Zero API Key) -->
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js" defer></script>
+  <script>
+    window.addEventListener('DOMContentLoaded', () => {
+      if (typeof tf !== 'undefined' && tf.setBackend) {
+        tf.setBackend('cpu').catch(() => {});
+      }
+    });
+  </script>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.0/dist/ort.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
@@ -866,11 +873,15 @@
     }
 
     function playAlertTone(severe = false) {
-      if (!state.soundEnabled) return;
+      if (!state.soundEnabled || !document.hasFocus()) return;
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return;
         const ac = new AudioCtx();
+        if (ac.state === 'suspended') {
+          ac.resume().catch(() => {});
+          return;
+        }
         const osc = ac.createOscillator();
         const gain = ac.createGain();
         osc.type = severe ? 'sawtooth' : 'sine';
